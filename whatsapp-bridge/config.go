@@ -34,8 +34,11 @@ type Config struct {
 
 	VaultCRMPath string
 
-	WhisperBackend   string // "local-cpp" or "openai-api"
-	WhisperModel     string
+	WhisperBackend string // "local-cpp" or "openai-api"
+	WhisperModel   string
+	// WhisperLanguage is passed to whisper-cli as --language. "auto" lets the
+	// model detect it per note; a fixed code forces every note through that
+	// language, which is wrong for anyone who sends or receives more than one.
 	WhisperLanguage  string
 	WhisperBinPath   string
 	WhisperModelPath string
@@ -69,11 +72,40 @@ type Config struct {
 	CaptureReactions  bool
 	AutoDownloadMedia bool
 
+	// KeepVoiceAudio saves each incoming voice note's audio under MediaPath, so
+	// turning transcription on later still covers notes older than the ~14 days
+	// WhatsApp keeps them. Chats the transcription filters exclude are never
+	// kept. See voice_audio.go.
+	KeepVoiceAudio bool
+
 	// Voice-note transcript backfill sweeper. Periodically re-enqueues any
 	// voice/audio rows with media keys but NULL transcripts, so transient
 	// failures self-heal instead of leaving permanent NULLs.
 	BackfillIntervalSeconds int
 	BackfillWindowDays      int
+
+	// DeviceName is the name this bridge shows in the phone's Linked devices
+	// list (WHATSAPP_DEVICE_NAME), so a member can tell it apart and unlink
+	// it. Empty keeps whatsmeow's own. FullHistory (WHATSAPP_FULL_HISTORY)
+	// asks the phone for its whole history when this device links, instead
+	// of the recent months it sends by default. Both take effect only on a
+	// device that has not linked yet: see device_props.go.
+	DeviceName  string
+	FullHistory bool
+
+	// DailySendLimit (WHATSAPP_DAILY_SEND_LIMIT, default 10) caps the
+	// messages sent per local calendar day; 0 turns sending off. It and the
+	// other send rules are enforced at confirm: see send_policy.go.
+	DailySendLimit int
+
+	// APIToken (WHATSAPP_API_TOKEN), when set, is required as a bearer token
+	// on every API request: see api_token.go. Never logged.
+	APIToken string
+
+	// ExitWithParent (WHATSAPP_EXIT_WITH_PARENT) shuts the bridge down when
+	// its stdin closes: set by an app that runs it, so the bridge never
+	// outlives the app. See parent_watch.go.
+	ExitWithParent bool
 }
 
 // LoadConfig reads every env var, applies defaults, and returns a populated Config.
@@ -107,8 +139,8 @@ func LoadConfig() (*Config, error) {
 		// — Config.Validate refused to boot without it, stranding every new
 		// install. Transcription stays fail-loud once explicitly enabled.
 		WhisperBackend:          getenv("WHATSAPP_WHISPER_BACKEND", "off"),
-		WhisperModel:            getenv("WHATSAPP_WHISPER_MODEL", "large-v3"),
-		WhisperLanguage:         getenv("WHATSAPP_WHISPER_LANGUAGE", "es"),
+		WhisperModel:            getenv("WHATSAPP_WHISPER_MODEL", "large-v3-turbo"),
+		WhisperLanguage:         getenv("WHATSAPP_WHISPER_LANGUAGE", "auto"),
 		WhisperBinPath:          getenv("WHATSAPP_WHISPER_BIN_PATH", ""),
 		WhisperModelPath:        expandPath(getenv("WHATSAPP_WHISPER_MODEL_PATH", ""), home),
 		WhisperAPIKey:           getenv("WHATSAPP_WHISPER_API_KEY", ""),
@@ -124,8 +156,14 @@ func LoadConfig() (*Config, error) {
 		CaptureCalls:            getenvBool("WHATSAPP_CAPTURE_CALLS", true),
 		CaptureReactions:        getenvBool("WHATSAPP_CAPTURE_REACTIONS", true),
 		AutoDownloadMedia:       getenvBool("WHATSAPP_AUTO_DOWNLOAD_MEDIA", false),
+		KeepVoiceAudio:          getenvBool("WHATSAPP_KEEP_VOICE_AUDIO", true),
 		BackfillIntervalSeconds: getenvInt("WHATSAPP_BACKFILL_INTERVAL_SECONDS", 900),
 		BackfillWindowDays:      getenvInt("WHATSAPP_BACKFILL_WINDOW_DAYS", 14),
+		DeviceName:              getenv("WHATSAPP_DEVICE_NAME", ""),
+		FullHistory:             getenvBool("WHATSAPP_FULL_HISTORY", false),
+		DailySendLimit:          getenvInt("WHATSAPP_DAILY_SEND_LIMIT", 10),
+		APIToken:                getenv("WHATSAPP_API_TOKEN", ""),
+		ExitWithParent:          getenvBool("WHATSAPP_EXIT_WITH_PARENT", false),
 	}
 
 	if err := c.Validate(); err != nil {
@@ -165,6 +203,9 @@ func (c *Config) Validate() error {
 	}
 	if c.AuditLogRetention < 1 {
 		return fmt.Errorf("WHATSAPP_AUDIT_LOG_RETENTION_DAYS must be >= 1")
+	}
+	if c.DailySendLimit < 0 {
+		return fmt.Errorf("WHATSAPP_DAILY_SEND_LIMIT=%d must be 0 (no sending) or more", c.DailySendLimit)
 	}
 	return nil
 }

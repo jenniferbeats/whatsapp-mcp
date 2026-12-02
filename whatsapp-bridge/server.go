@@ -31,8 +31,7 @@ func NewServer(cfg *Config, db *sql.DB, bridge *Bridge, backfiller *TranscriptBa
 	s := &Server{cfg: cfg, db: db, bridge: bridge, backfiller: backfiller, mux: http.NewServeMux()}
 	s.registerRoutes()
 	s.server = &http.Server{
-		Addr:              fmt.Sprintf("%s:%d", cfg.BridgeHost, cfg.BridgePort),
-		Handler:           newOriginGuard(s.mux, cfg.AllowedOrigins),
+		Handler:           newOriginGuard(newTokenGuard(s.mux, cfg.APIToken), cfg.AllowedOrigins),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -51,10 +50,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/auth/qr", s.handleAuthQR)
 	s.mux.HandleFunc("POST /api/auth/pair-phone", s.handlePairPhone)
 	s.mux.HandleFunc("POST /api/auth/reconnect", s.handleAuthReconnect)
+	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 
 	s.mux.HandleFunc("GET /api/chats", s.handleListChats)
 	s.mux.HandleFunc("GET /api/messages", s.handleListMessages)
 	s.mux.HandleFunc("GET /api/contacts/search", s.handleSearchContacts)
+	s.mux.HandleFunc("GET /api/aliases", s.handleAliases)
 	s.mux.HandleFunc("GET /api/groups", s.handleListGroups)
 
 	s.mux.HandleFunc("POST /api/sends", s.handleCreateDraft)
@@ -120,18 +121,22 @@ func (s *Server) handleRequestHistory(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) ListenAndServe(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.server.Addr)
-	if err != nil {
-		return err
-	}
+// ListenAPI binds the API address. run calls it before opening the store or
+// connecting to WhatsApp, so a second bridge copy fails here and not after it has
+// kicked the first copy's WhatsApp session off. See run.
+func ListenAPI(cfg *Config) (net.Listener, error) {
+	return net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.BridgeHost, cfg.BridgePort))
+}
+
+// Serve runs the API on a listener the caller already bound with ListenAPI.
+func (s *Server) Serve(ln net.Listener) error {
 	// Announce the bound port for supervisors. With WHATSAPP_BRIDGE_PORT=0
 	// the OS picks a free port (multi-instance installs); the one greppable
 	// stdout line + the sidecar file are how they learn it.
 	port := ln.Addr().(*net.TCPAddr).Port
 	log.Printf("BRIDGE_LISTENING port=%d", port)
 	s.writePortFile(port)
-	err = s.server.Serve(ln)
+	err := s.server.Serve(ln)
 	if err == http.ErrServerClosed {
 		return nil
 	}
@@ -139,10 +144,17 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 }
 
 // writePortFile drops the bound port next to the database so a supervisor
-// can discover it without parsing stdout. Best-effort; never fatal.
+// can discover it without parsing stdout. Best-effort; never fatal. Written
+// to a temp name and renamed, so a reader (the MCP server reads it on every
+// request) never sees a half-written file.
 func (s *Server) writePortFile(port int) {
 	path := filepath.Join(filepath.Dir(s.cfg.DBPath), "bridge.port")
-	if err := os.WriteFile(path, []byte(strconv.Itoa(port)), 0o600); err != nil {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(port)), 0o600); err != nil {
+		log.Printf("port file write failed (non-fatal): %v", err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		log.Printf("port file write failed (non-fatal): %v", err)
 	}
 }
@@ -364,6 +376,11 @@ type statusResponse struct {
 	// being able to say it had been that way for a day. The duration is what
 	// makes the state actionable. See watchdog.go.
 	DisconnectedSeconds int64 `json:"disconnected_seconds,omitempty"`
+
+	// SendsToday of DailySendLimit, so an app can put the promise on its send
+	// button ("Send · 3 of 10 today"). See send_policy.go.
+	SendsToday     int `json:"sends_today"`
+	DailySendLimit int `json:"daily_send_limit"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -390,6 +407,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if down := s.bridge.DisconnectedFor(); down > 0 {
 		resp.DisconnectedSeconds = int64(down.Seconds())
+	}
+	resp.DailySendLimit = s.cfg.DailySendLimit
+	if n, err := countSendsSince(r.Context(), s.db, localMidnight(time.Now()), s.ownJIDs()); err == nil {
+		resp.SendsToday = n
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -463,6 +484,22 @@ func (s *Server) handleAuthReconnect(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"auth_state": string(snap.State)})
 }
 
+// handleAuthLogout unlinks this device from the member's WhatsApp, so it
+// leaves the phone's Linked devices list instead of lingering there after an
+// app's "Disconnect". whatsmeow deletes the local device row afterwards, so
+// this process then exits for a supervisor restart (exitIfDeviceDeleted).
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if s.bridge.client.Store.ID == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"unlinked": false, "auth_state": string(s.bridge.AuthSnapshot().State)})
+		return
+	}
+	if err := s.bridge.client.Logout(r.Context()); err != nil {
+		writeJSON(w, http.StatusBadGateway, errorResponse{Error: "logout_failed", Details: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"unlinked": true})
+}
+
 type chatRow struct {
 	JID                string `json:"jid"`
 	ChatType           string `json:"chat_type"`
@@ -470,6 +507,9 @@ type chatRow struct {
 	LastMessageTime    int64  `json:"last_message_time"`
 	LastMessagePreview string `json:"last_message_preview"`
 	UnreadCount        int    `json:"unread_count"`
+	// Aliases are the chat's other JIDs (see jid_family.go), so a client
+	// can tell that a phone-JID row and a LID row are the same person.
+	Aliases []string `json:"aliases,omitempty"`
 }
 
 type chatListResponse struct {
@@ -510,6 +550,12 @@ func (s *Server) handleListChats(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		out.Chats = append(out.Chats, c)
+	}
+	rows.Close()
+	for i := range out.Chats {
+		if family := s.jidFamily(r.Context(), out.Chats[i].JID); len(family) > 1 {
+			out.Chats[i].Aliases = family[1:]
+		}
 	}
 	out.Count = len(out.Chats)
 	out.BridgeState = s.currentBridgeState()
@@ -604,7 +650,7 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		       COALESCE(scrubbed_text, COALESCE(content_text, '')),
 		       is_from_me, voice_note_transcript, COALESCE(quoted_message_id, '')
 		FROM messages
-		WHERE %s
+		WHERE %s AND is_deleted = 0
 		ORDER BY timestamp DESC, id DESC
 		LIMIT ?
 	`, where)
@@ -625,6 +671,12 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		m.IsFromMe = fromMe == 1
+		if m.Transcript != nil {
+			// Same as the message text beside it (scrubbed_text): a transcript is
+			// words from outside. The stored transcript stays as spoken.
+			scrubbed, _ := Scrub(*m.Transcript)
+			m.Transcript = &scrubbed
+		}
 		out.Messages = append(out.Messages, m)
 	}
 	out.Count = len(out.Messages)
